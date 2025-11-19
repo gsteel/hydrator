@@ -33,6 +33,7 @@ use Patchlevel\Hydrator\Tests\Unit\Fixture\LazyProfileCreated;
 use Patchlevel\Hydrator\Tests\Unit\Fixture\NormalizerInBaseClassDefinedDto;
 use Patchlevel\Hydrator\Tests\Unit\Fixture\ParentDto;
 use Patchlevel\Hydrator\Tests\Unit\Fixture\ProfileCreated;
+use Patchlevel\Hydrator\Tests\Unit\Fixture\ProfileCreatedWithInlineNormalizer;
 use Patchlevel\Hydrator\Tests\Unit\Fixture\ProfileCreatedWithNormalizer;
 use Patchlevel\Hydrator\Tests\Unit\Fixture\ProfileCreatedWrapper;
 use Patchlevel\Hydrator\Tests\Unit\Fixture\ProfileId;
@@ -113,7 +114,7 @@ final class MetadataHydratorTest extends TestCase
         $this->hydrator->extract($dto1);
     }
 
-    public function testExtractWithInferNormalizer2(): void
+    public function testExtractWithInferNormalizer(): void
     {
         $result = $this->hydrator->extract(
             new InferNormalizerWithNullableDto(
@@ -145,6 +146,20 @@ final class MetadataHydratorTest extends TestCase
                     Email::fromString('info@patchlevel.de'),
                 ),
             ),
+        );
+    }
+
+    #[RequiresPhp('>=8.5')]
+    public function testExtractWithInlineNormalizer(): void
+    {
+        $event = new ProfileCreatedWithInlineNormalizer(
+            ProfileId::fromString('1'),
+            Email::fromString('info@patchlevel.de'),
+        );
+
+        self::assertEquals(
+            ['profileId' => '1', 'email' => 'info@patchlevel.de'],
+            $this->hydrator->extract($event),
         );
     }
 
@@ -234,6 +249,22 @@ final class MetadataHydratorTest extends TestCase
             ProfileCreated::class,
             ['profileId' => null, 'email' => null],
         );
+    }
+
+    #[RequiresPhp('>=8.5')]
+    public function testHydrateWithInlineNormalizer(): void
+    {
+        $expected = new ProfileCreatedWithInlineNormalizer(
+            ProfileId::fromString('1'),
+            Email::fromString('info@patchlevel.de'),
+        );
+
+        $event = $this->hydrator->hydrate(
+            ProfileCreatedWithInlineNormalizer::class,
+            ['profileId' => '1', 'email' => 'info@patchlevel.de'],
+        );
+
+        self::assertEquals($expected, $event);
     }
 
     public function testDenormalizationFailure(): void
