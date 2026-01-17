@@ -1,23 +1,27 @@
 <?php
 
-declare(strict_types=1);
+namespace Unit\Cryptography;
 
-namespace Patchlevel\Hydrator\Tests\Unit\Cryptography;
-
-use Patchlevel\Hydrator\Attribute\SensitiveData;
 use Patchlevel\Hydrator\Cryptography\Cipher\Cipher;
 use Patchlevel\Hydrator\Cryptography\Cipher\CipherKey;
 use Patchlevel\Hydrator\Cryptography\Cipher\CipherKeyFactory;
 use Patchlevel\Hydrator\Cryptography\Cipher\DecryptionFailed;
+use Patchlevel\Hydrator\Cryptography\BaseCryptographer;
 use Patchlevel\Hydrator\Cryptography\CryptographyMetadataFactory;
+use Patchlevel\Hydrator\Cryptography\CryptographyMiddleware;
 use Patchlevel\Hydrator\Cryptography\MissingSubjectId;
-use Patchlevel\Hydrator\Cryptography\SensitiveDataPayloadCryptographer;
 use Patchlevel\Hydrator\Cryptography\Store\CipherKeyNotExists;
 use Patchlevel\Hydrator\Cryptography\Store\CipherKeyStore;
+use Patchlevel\Hydrator\Cryptography\SubjectIds;
 use Patchlevel\Hydrator\Cryptography\UnsupportedSubjectId;
 use Patchlevel\Hydrator\Metadata\AttributeMetadataFactory;
 use Patchlevel\Hydrator\Metadata\ClassMetadata;
+use Patchlevel\Hydrator\Middleware\Middleware;
+use Patchlevel\Hydrator\Middleware\Stack;
+use Patchlevel\Hydrator\Middleware\TransformMiddleware;
 use Patchlevel\Hydrator\Tests\Unit\Fixture\Email;
+use Patchlevel\Hydrator\Tests\Unit\Fixture\ProfileCreated;
+use Patchlevel\Hydrator\Tests\Unit\Fixture\ProfileId;
 use Patchlevel\Hydrator\Tests\Unit\Fixture\SensitiveDataProfileCreated;
 use Patchlevel\Hydrator\Tests\Unit\Fixture\SensitiveDataProfileCreatedFallbackCallback;
 use Patchlevel\Hydrator\Tests\Unit\Fixture\SensitiveDataWithStringableSubjectId;
@@ -25,8 +29,8 @@ use Patchlevel\Hydrator\Tests\Unit\Fixture\StringableSubjectId;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\TestCase;
 
-#[CoversClass(SensitiveDataPayloadCryptographer::class)]
-final class SensitiveDataPayloadCryptographerTest extends TestCase
+#[CoversClass(BaseCryptographer::class)]
+class CryptographerV1Test extends TestCase
 {
     public function testSkipEncrypt(): void
     {
@@ -36,17 +40,38 @@ final class SensitiveDataPayloadCryptographerTest extends TestCase
         $cipherKeyFactory = $this->createMock(CipherKeyFactory::class);
         $cipher = $this->createMock(Cipher::class);
 
-        $cryptographer = new SensitiveDataPayloadCryptographer(
+        $middleware = new CryptographyMiddleware(
+            $cipher,
             $cipherKeyStore,
             $cipherKeyFactory,
-            $cipher,
         );
 
-        $payload = ['id' => 'foo', 'email' => 'info@patchlevel.de'];
+        $object = new ProfileCreated(
+            ProfileId::fromString('foo'),
+            Email::fromString('info@patchlevel.de'),
+        );
 
-        $result = $cryptographer->encrypt($this->metadata(SensitiveData::class), ['id' => 'foo', 'email' => 'info@patchlevel.de']);
+        $expected = ['profileId' => 'foo', 'email' => 'info@patchlevel.de'];
 
-        self::assertSame($payload, $result);
+        $metadata = $this->metadata(ProfileCreated::class);
+
+        $otherMiddleware = $this->createMock(Middleware::class);
+        $stack = new Stack([$otherMiddleware]);
+
+        $otherMiddleware
+            ->expects($this->once())
+            ->method('extract')
+            ->with($metadata, $object, [SubjectIds::class => new SubjectIds()], $stack)
+            ->willReturn($expected);
+
+        $result = $middleware->extract(
+            $metadata,
+            $object,
+            [],
+            $stack,
+        );
+
+        self::assertSame($expected, $result);
     }
 
     public function testEncryptWithMissingKey(): void
@@ -68,15 +93,36 @@ final class SensitiveDataPayloadCryptographerTest extends TestCase
         $cipher->expects($this->once())->method('encrypt')->with($cipherKey, 'info@patchlevel.de')
             ->willReturn('encrypted');
 
-        $cryptographer = new SensitiveDataPayloadCryptographer(
-            $cipherKeyStore,
-            $cipherKeyFactory,
-            $cipher,
+        $object = new SensitiveDataProfileCreated(
+            ProfileId::fromString('foo'),
+            Email::fromString('info@patchlevel.de'),
         );
 
-        $result = $cryptographer->encrypt($this->metadata(SensitiveDataProfileCreated::class), ['id' => 'foo', 'email' => 'info@patchlevel.de']);
+        $metadata = $this->metadata(SensitiveDataProfileCreated::class);
 
-        self::assertEquals(['id' => 'foo', 'email' => 'encrypted'], $result);
+        $otherMiddleware = $this->createMock(Middleware::class);
+        $stack = new Stack([$otherMiddleware]);
+
+        $otherMiddleware
+            ->expects($this->once())
+            ->method('extract')
+            ->with($metadata, $object, [SubjectIds::class => new SubjectIds(['default' => 'foo'])], $stack)
+            ->willReturn(['id' => 'foo', 'email' => 'info@patchlevel.de']);
+
+        $middleware = new CryptographyMiddleware(
+            $cipher,
+            $cipherKeyStore,
+            $cipherKeyFactory,
+        );
+
+        $result = $middleware->extract(
+            $metadata,
+            $object,
+            [],
+            $stack,
+        );
+
+        self::assertEquals(['id' => 'foo', '!email' => 'encrypted'], $result);
     }
 
     public function testEncryptWithExistingKey(): void
@@ -101,18 +147,39 @@ final class SensitiveDataPayloadCryptographerTest extends TestCase
         $cipher->expects($this->once())->method('encrypt')->with($cipherKey, 'info@patchlevel.de')
             ->willReturn('encrypted');
 
-        $cryptographer = new SensitiveDataPayloadCryptographer(
-            $cipherKeyStore,
-            $cipherKeyFactory,
-            $cipher,
+        $object = new SensitiveDataProfileCreated(
+            ProfileId::fromString('foo'),
+            Email::fromString('info@patchlevel.de'),
         );
 
-        $result = $cryptographer->encrypt($this->metadata(SensitiveDataProfileCreated::class), ['id' => 'foo', 'email' => 'info@patchlevel.de']);
+        $metadata = $this->metadata(SensitiveDataProfileCreated::class);
 
-        self::assertEquals(['id' => 'foo', 'email' => 'encrypted'], $result);
+        $otherMiddleware = $this->createMock(Middleware::class);
+        $stack = new Stack([$otherMiddleware]);
+
+        $otherMiddleware
+            ->expects($this->once())
+            ->method('extract')
+            ->with($metadata, $object, [SubjectIds::class => new SubjectIds(['default' => 'foo'])], $stack)
+            ->willReturn(['id' => 'foo', 'email' => 'info@patchlevel.de']);
+
+        $middleware = new CryptographyMiddleware(
+            $cipher,
+            $cipherKeyStore,
+            $cipherKeyFactory,
+        );
+
+        $result = $middleware->extract(
+            $metadata,
+            $object,
+            [],
+            $stack,
+        );
+
+        self::assertEquals(['id' => 'foo', '!email' => 'encrypted'], $result);
     }
 
-    public function testEncryptWithExistingKeyEncryptedFieldName(): void
+    public function testEncryptWithoutEncryptedFieldPrefix(): void
     {
         $cipherKey = new CipherKey(
             'foo',
@@ -134,16 +201,37 @@ final class SensitiveDataPayloadCryptographerTest extends TestCase
         $cipher->expects($this->once())->method('encrypt')->with($cipherKey, 'info@patchlevel.de')
             ->willReturn('encrypted');
 
-        $cryptographer = new SensitiveDataPayloadCryptographer(
-            $cipherKeyStore,
-            $cipherKeyFactory,
-            $cipher,
-            true,
+        $object = new SensitiveDataProfileCreated(
+            ProfileId::fromString('foo'),
+            Email::fromString('info@patchlevel.de'),
         );
 
-        $result = $cryptographer->encrypt($this->metadata(SensitiveDataProfileCreated::class), ['id' => 'foo', 'email' => 'info@patchlevel.de']);
+        $metadata = $this->metadata(SensitiveDataProfileCreated::class);
 
-        self::assertEquals(['id' => 'foo', '!email' => 'encrypted'], $result);
+        $otherMiddleware = $this->createMock(Middleware::class);
+        $stack = new Stack([$otherMiddleware]);
+
+        $otherMiddleware
+            ->expects($this->once())
+            ->method('extract')
+            ->with($metadata, $object, [SubjectIds::class => new SubjectIds(['default' => 'foo'])], $stack)
+            ->willReturn(['id' => 'foo', 'email' => 'info@patchlevel.de']);
+
+        $middleware = new CryptographyMiddleware(
+            $cipher,
+            $cipherKeyStore,
+            $cipherKeyFactory,
+            null,
+        );
+
+        $result = $middleware->extract(
+            $metadata,
+            $object,
+            [],
+            $stack,
+        );
+
+        self::assertEquals(['id' => 'foo', 'email' => 'encrypted'], $result);
     }
 
     public function testSkipDecrypt(): void
@@ -154,17 +242,38 @@ final class SensitiveDataPayloadCryptographerTest extends TestCase
         $cipherKeyFactory = $this->createMock(CipherKeyFactory::class);
         $cipher = $this->createMock(Cipher::class);
 
-        $cryptographer = new SensitiveDataPayloadCryptographer(
-            $cipherKeyStore,
-            $cipherKeyFactory,
-            $cipher,
+        $data = ['profileId' => 'foo', 'email' => 'info@patchlevel.de'];
+
+        $expected = new ProfileCreated(
+            ProfileId::fromString('foo'),
+            Email::fromString('info@patchlevel.de'),
         );
 
-        $payload = ['id' => 'foo', 'email' => 'info@patchlevel.de'];
+        $metadata = $this->metadata(ProfileCreated::class);
 
-        $result = $cryptographer->decrypt($this->metadata(SensitiveData::class), ['id' => 'foo', 'email' => 'info@patchlevel.de']);
+        $otherMiddleware = $this->createMock(Middleware::class);
+        $stack = new Stack([$otherMiddleware]);
 
-        self::assertSame($payload, $result);
+        $otherMiddleware
+            ->expects($this->once())
+            ->method('hydrate')
+            ->with($metadata, $data, [SubjectIds::class => new SubjectIds()], $stack)
+            ->willReturn($expected);
+
+        $middleware = new CryptographyMiddleware(
+            $cipher,
+            $cipherKeyStore,
+            $cipherKeyFactory,
+        );
+
+        $result = $middleware->hydrate(
+            $metadata,
+            $data,
+            [],
+            $stack,
+        );
+
+        self::assertSame($expected, $result);
     }
 
     public function testDecryptWithMissingKey(): void
@@ -178,13 +287,18 @@ final class SensitiveDataPayloadCryptographerTest extends TestCase
         $cipher = $this->createMock(Cipher::class);
         $cipher->expects($this->never())->method('decrypt');
 
-        $cryptographer = new SensitiveDataPayloadCryptographer(
+        $middleware = new CryptographyMiddleware(
+            $cipher,
             $cipherKeyStore,
             $cipherKeyFactory,
-            $cipher,
         );
 
-        $result = $cryptographer->decrypt($this->metadata(SensitiveDataProfileCreated::class), ['id' => 'foo', 'email' => 'encrypted']);
+        $result = $middleware->hydrate(
+            $this->metadata(SensitiveDataProfileCreated::class),
+            ['id' => 'foo', 'email' => 'encrypted'],
+            [],
+            new Stack([new TransformMiddleware()]),
+        );
 
         self::assertEquals(['id' => 'foo', 'email' => new Email('unknown')], $result);
     }
@@ -211,13 +325,18 @@ final class SensitiveDataPayloadCryptographerTest extends TestCase
         $cipher->expects($this->once())->method('decrypt')->with($cipherKey, 'encrypted')
             ->willThrowException(new DecryptionFailed());
 
-        $cryptographer = new SensitiveDataPayloadCryptographer(
+        $middleware = new CryptographyMiddleware(
+            $cipher,
             $cipherKeyStore,
             $cipherKeyFactory,
-            $cipher,
         );
 
-        $result = $cryptographer->decrypt($this->metadata(SensitiveDataProfileCreated::class), ['id' => 'foo', 'email' => 'encrypted']);
+        $result = $middleware->hydrate(
+            $this->metadata(SensitiveDataProfileCreated::class),
+            ['id' => 'foo', 'email' => 'encrypted'],
+            [],
+            new Stack([new TransformMiddleware()]),
+        );
 
         self::assertEquals(['id' => 'foo', 'email' => new Email('unknown')], $result);
     }
@@ -241,13 +360,18 @@ final class SensitiveDataPayloadCryptographerTest extends TestCase
         $cipher->expects($this->once())->method('decrypt')->with($cipherKey, 'encrypted')
             ->willThrowException(new DecryptionFailed());
 
-        $cryptographer = new SensitiveDataPayloadCryptographer(
+        $middleware = new CryptographyMiddleware(
+            $cipher,
             $cipherKeyStore,
             $cipherKeyFactory,
-            $cipher,
         );
 
-        $result = $cryptographer->decrypt($this->metadata(SensitiveDataProfileCreatedFallbackCallback::class), ['id' => 'foo', 'email' => 'encrypted']);
+        $result = $middleware->hydrate(
+            $this->metadata(SensitiveDataProfileCreatedFallbackCallback::class),
+            ['id' => 'foo', 'email' => 'encrypted'],
+            [],
+            new Stack([new TransformMiddleware()]),
+        );
 
         self::assertEquals(['id' => 'foo', 'email' => new Email('foo@example.com')], $result);
     }
@@ -271,14 +395,19 @@ final class SensitiveDataPayloadCryptographerTest extends TestCase
         $cipher->expects($this->once())->method('decrypt')->with($cipherKey, 'encrypted')
             ->willReturn('info@patchlevel.de');
 
-        $cryptographer = new SensitiveDataPayloadCryptographer(
+        $middleware = new CryptographyMiddleware(
+            $cipher,
             $cipherKeyStore,
             $cipherKeyFactory,
-            $cipher,
-            false,
+            null,
         );
 
-        $result = $cryptographer->decrypt($this->metadata(SensitiveDataProfileCreated::class), ['id' => 'foo', 'email' => 'encrypted']);
+        $result = $middleware->hydrate(
+            $this->metadata(SensitiveDataProfileCreated::class),
+            ['id' => 'foo', 'email' => 'encrypted'],
+            [],
+            new Stack([new TransformMiddleware()]),
+        );
 
         self::assertEquals(['id' => 'foo', 'email' => 'info@patchlevel.de'], $result);
     }
@@ -305,14 +434,18 @@ final class SensitiveDataPayloadCryptographerTest extends TestCase
             ->with($cipherKey, 'encrypted')
             ->willReturn('info@patchlevel.de');
 
-        $cryptographer = new SensitiveDataPayloadCryptographer(
+        $middleware = new CryptographyMiddleware(
+            $cipher,
             $cipherKeyStore,
             $cipherKeyFactory,
-            $cipher,
-            true,
         );
 
-        $result = $cryptographer->decrypt($this->metadata(SensitiveDataProfileCreated::class), ['id' => 'foo', '!email' => 'encrypted']);
+        $result = $middleware->hydrate(
+            $this->metadata(SensitiveDataProfileCreated::class),
+            ['id' => 'foo', '!email' => 'encrypted'],
+            [],
+            new Stack([new TransformMiddleware()]),
+        );
 
         self::assertEquals(['id' => 'foo', 'email' => 'info@patchlevel.de'], $result);
     }
@@ -334,46 +467,18 @@ final class SensitiveDataPayloadCryptographerTest extends TestCase
 
         $cipher = $this->createMock(Cipher::class);
 
-        $cryptographer = new SensitiveDataPayloadCryptographer(
+        $middleware = new CryptographyMiddleware(
+            $cipher,
             $cipherKeyStore,
             $cipherKeyFactory,
-            $cipher,
-            true,
         );
 
-        $result = $cryptographer->decrypt($this->metadata(SensitiveDataProfileCreated::class), ['id' => 'foo', 'email' => 'info@patchlevel.de']);
-
-        self::assertEquals(['id' => 'foo', 'email' => 'info@patchlevel.de'], $result);
-    }
-
-    public function testDecryptWithValidKeyAndEncryptedFieldNameAndFallbackFieldName(): void
-    {
-        $cipherKey = new CipherKey(
-            'foo',
-            'bar',
-            'baz',
+        $result = $middleware->hydrate(
+            $this->metadata(SensitiveDataProfileCreated::class),
+            ['id' => 'foo', 'email' => 'info@patchlevel.de'],
+            [],
+            new Stack([new TransformMiddleware()]),
         );
-
-        $cipherKeyStore = $this->createMock(CipherKeyStore::class);
-        $cipherKeyStore->method('get')->with('foo')->willReturn($cipherKey);
-        $cipherKeyStore->expects($this->never())->method('store')->with('foo', $this->isInstanceOf(CipherKey::class));
-
-        $cipherKeyFactory = $this->createMock(CipherKeyFactory::class);
-        $cipherKeyFactory->expects($this->never())->method('__invoke');
-
-        $cipher = $this->createMock(Cipher::class);
-        $cipher->expects($this->once())->method('decrypt')->with($cipherKey, 'encrypted')
-            ->willReturn('info@patchlevel.de');
-
-        $cryptographer = new SensitiveDataPayloadCryptographer(
-            $cipherKeyStore,
-            $cipherKeyFactory,
-            $cipher,
-            true,
-            true,
-        );
-
-        $result = $cryptographer->decrypt($this->metadata(SensitiveDataProfileCreated::class), ['id' => 'foo', 'email' => 'encrypted']);
 
         self::assertEquals(['id' => 'foo', 'email' => 'info@patchlevel.de'], $result);
     }
@@ -386,13 +491,18 @@ final class SensitiveDataPayloadCryptographerTest extends TestCase
         $cipherKeyFactory = $this->createMock(CipherKeyFactory::class);
         $cipher = $this->createMock(Cipher::class);
 
-        $cryptographer = new SensitiveDataPayloadCryptographer(
+        $middleware = new CryptographyMiddleware(
+            $cipher,
             $cipherKeyStore,
             $cipherKeyFactory,
-            $cipher,
         );
 
-        $cryptographer->decrypt($this->metadata(SensitiveDataProfileCreated::class), ['id' => null, 'email' => 'encrypted']);
+        $middleware->hydrate(
+            $this->metadata(SensitiveDataProfileCreated::class),
+            ['id' => null, 'email' => 'encrypted'],
+            [],
+            new Stack([new TransformMiddleware()]),
+        );
     }
 
     public function testMissingSubjectId(): void
@@ -403,13 +513,18 @@ final class SensitiveDataPayloadCryptographerTest extends TestCase
         $cipherKeyFactory = $this->createMock(CipherKeyFactory::class);
         $cipher = $this->createMock(Cipher::class);
 
-        $cryptographer = new SensitiveDataPayloadCryptographer(
+        $middleware = new CryptographyMiddleware(
+            $cipher,
             $cipherKeyStore,
             $cipherKeyFactory,
-            $cipher,
         );
 
-        $cryptographer->decrypt($this->metadata(SensitiveDataProfileCreated::class), ['email' => 'encrypted']);
+        $middleware->hydrate(
+            $this->metadata(SensitiveDataProfileCreated::class),
+            ['email' => 'encrypted'],
+            [],
+            new Stack([new TransformMiddleware()]),
+        );
     }
 
     public function testStringableSubjectId(): void
@@ -431,17 +546,19 @@ final class SensitiveDataPayloadCryptographerTest extends TestCase
         $cipher->expects($this->once())->method('encrypt')->with($cipherKey, 'John Doe')
             ->willReturn('encrypted');
 
-        $cryptographer = new SensitiveDataPayloadCryptographer(
+        $middleware = new CryptographyMiddleware(
+            $cipher,
             $cipherKeyStore,
             $cipherKeyFactory,
-            $cipher,
         );
 
         $subjectId = new StringableSubjectId('user-123');
 
-        $result = $cryptographer->encrypt(
+        $result = $middleware->extract(
             $this->metadata(SensitiveDataWithStringableSubjectId::class),
             ['subjectId' => $subjectId, 'name' => 'John Doe'],
+            [],
+            new Stack([new TransformMiddleware()]),
         );
 
         self::assertEquals(['subjectId' => $subjectId, 'name' => 'encrypted'], $result);
@@ -458,15 +575,26 @@ final class SensitiveDataPayloadCryptographerTest extends TestCase
             ->method('store')
             ->with('foo', $this->isInstanceOf(CipherKey::class));
 
-        $cryptographer = SensitiveDataPayloadCryptographer::createWithOpenssl($cipherKeyStore);
+        $middleware = CryptographyMiddleware::createWithOpenssl($cipherKeyStore);
 
         $data = ['id' => 'foo', 'email' => 'info@patchlevel.de'];
-        $enrcyptedData = $cryptographer->encrypt($this->metadata(SensitiveDataProfileCreated::class), $data);
+
+        $enrcyptedData = $middleware->extract(
+            $this->metadata(SensitiveDataProfileCreated::class),
+            $data,
+            [],
+            new Stack([new TransformMiddleware()]),
+        );
 
         self::assertNotSame('info@patchlevel.de', $enrcyptedData['email']);
         self::assertSame('aUYxMzQ2bm80cUNCcE1wOUsveitUSmdGaHpYYjNoQWp1VGxTQXVITXRDVT0=', $enrcyptedData['email']);
 
-        $decryptedData = $cryptographer->decrypt($this->metadata(SensitiveDataProfileCreated::class), $enrcyptedData);
+        $decryptedData = $middleware->hydrate(
+            $this->metadata(SensitiveDataProfileCreated::class),
+            $enrcyptedData,
+            [],
+            new Stack([new TransformMiddleware()])
+        );
 
         self::assertSame($data, $decryptedData);
     }

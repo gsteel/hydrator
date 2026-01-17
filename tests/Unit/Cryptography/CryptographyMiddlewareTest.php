@@ -4,60 +4,96 @@ declare(strict_types=1);
 
 namespace Patchlevel\Hydrator\Tests\Unit\Cryptography;
 
+use Patchlevel\Hydrator\Cryptography\Cipher\Cipher;
+use Patchlevel\Hydrator\Cryptography\Cipher\CipherKey;
+use Patchlevel\Hydrator\Cryptography\Cipher\CipherKeyFactory;
+use Patchlevel\Hydrator\Cryptography\CryptographyMetadataFactory;
 use Patchlevel\Hydrator\Cryptography\CryptographyMiddleware;
-use Patchlevel\Hydrator\Cryptography\PayloadCryptographer;
+use Patchlevel\Hydrator\Cryptography\MissingSubjectId;
+use Patchlevel\Hydrator\Cryptography\Store\CipherKeyNotExists;
+use Patchlevel\Hydrator\Cryptography\Store\CipherKeyStore;
+use Patchlevel\Hydrator\Cryptography\UnsupportedSubjectId;
+use Patchlevel\Hydrator\Metadata\AttributeMetadataFactory;
 use Patchlevel\Hydrator\Metadata\ClassMetadata;
-use Patchlevel\Hydrator\Middleware\Middleware;
 use Patchlevel\Hydrator\Middleware\Stack;
+use Patchlevel\Hydrator\Middleware\TransformMiddleware;
+use Patchlevel\Hydrator\Tests\Unit\Fixture\SensitiveDataProfileCreated;
+use Patchlevel\Hydrator\Tests\Unit\Fixture\SensitiveDataWithStringableSubjectId;
+use Patchlevel\Hydrator\Tests\Unit\Fixture\StringableSubjectId;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\TestCase;
-use ReflectionClass;
-use stdClass;
 
 #[CoversClass(CryptographyMiddleware::class)]
 final class CryptographyMiddlewareTest extends TestCase
 {
-    public function testHydrate(): void
+    public function testUnsupportedSubjectId(): void
     {
-        $metadata = new ClassMetadata(new ReflectionClass(stdClass::class));
+        $this->expectException(UnsupportedSubjectId::class);
 
-        $payloadCryptographer = $this->createMock(PayloadCryptographer::class);
-        $payloadCryptographer->expects($this->once())->method('decrypt')->with($metadata, ['name' => 'foo'])->willReturn(['name' => 'bar']);
+        $middleware = new CryptographyMiddleware();
 
-        $object = new stdClass();
-
-        $cryptographyMiddleware = new CryptographyMiddleware($payloadCryptographer);
-
-        $otherMiddleware = $this->createMock(Middleware::class);
-
-        $stack = new Stack([$otherMiddleware]);
-
-        $otherMiddleware->expects($this->once())->method('hydrate')->with($metadata, ['name' => 'bar'], [], $stack)->willReturn($object);
-
-        $result = $cryptographyMiddleware->hydrate($metadata, ['name' => 'foo'], [], $stack);
-
-        self::assertSame($object, $result);
+        $middleware->hydrate(
+            $this->metadata(SensitiveDataProfileCreated::class),
+            ['id' => null, 'email' => 'encrypted'],
+            [],
+            new Stack([new TransformMiddleware()]),
+        );
     }
 
-    public function testExtract(): void
+    public function testMissingSubjectId(): void
     {
-        $metadata = new ClassMetadata(new ReflectionClass(stdClass::class));
+        $this->expectException(MissingSubjectId::class);
 
-        $payloadCryptographer = $this->createMock(PayloadCryptographer::class);
-        $payloadCryptographer->expects($this->once())->method('encrypt')->with($metadata, ['name' => 'foo'])->willReturn(['name' => 'bar']);
+        $middleware = new CryptographyMiddleware();
 
-        $object = new stdClass();
+        $middleware->hydrate(
+            $this->metadata(SensitiveDataProfileCreated::class),
+            ['email' => 'encrypted'],
+            [],
+            new Stack([new TransformMiddleware()]),
+        );
+    }
 
-        $cryptographyMiddleware = new CryptographyMiddleware($payloadCryptographer);
+    public function testStringableSubjectId(): void
+    {
+        $cipherKey = new CipherKey(
+            'user-123',
+            'bar',
+            'baz',
+        );
 
-        $otherMiddleware = $this->createMock(Middleware::class);
+        $cipherKeyStore = $this->createMock(CipherKeyStore::class);
+        $cipherKeyStore->method('get')->willThrowException(new CipherKeyNotExists('user-123'));
+        $cipherKeyStore->expects($this->once())->method('store')->with('user-123', $cipherKey);
 
-        $stack = new Stack([$otherMiddleware]);
+        $cipherKeyFactory = $this->createMock(CipherKeyFactory::class);
+        $cipherKeyFactory->expects($this->once())->method('__invoke')->willReturn($cipherKey);
 
-        $otherMiddleware->expects($this->once())->method('extract')->with($metadata, $object, [], $stack)->willReturn(['name' => 'foo']);
+        $cipher = $this->createMock(Cipher::class);
+        $cipher->expects($this->once())->method('encrypt')->with($cipherKey, 'John Doe')
+            ->willReturn('encrypted');
 
-        $result = $cryptographyMiddleware->extract($metadata, $object, [], $stack);
+        $middleware = new CryptographyMiddleware();
 
-        self::assertSame(['name' => 'bar'], $result);
+        $subjectId = new StringableSubjectId('user-123');
+
+        $result = $middleware->extract(
+            $this->metadata(SensitiveDataWithStringableSubjectId::class),
+            ['subjectId' => $subjectId, 'name' => 'John Doe'],
+            [],
+            new Stack([new TransformMiddleware()]),
+        );
+
+        self::assertEquals(['subjectId' => $subjectId, 'name' => 'encrypted'], $result);
+    }
+
+    /** @param class-string $class */
+    private function metadata(string $class): ClassMetadata
+    {
+        $factory = new CryptographyMetadataFactory(
+            new AttributeMetadataFactory(),
+        );
+
+        return $factory->metadata($class);
     }
 }
